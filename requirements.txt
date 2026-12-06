@@ -5,5 +5,5 @@ playwright
 speedtest-cli
 psutil
 Flask
-[httpx]socks
+httpx[socks]
 python-telegram-bot
