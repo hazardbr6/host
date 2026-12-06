@@ -167,7 +167,7 @@ CHILD_WATCHDOG_LOCK = threading.Lock()
 
 
 def _hosted_popen_kwargs(cwd: str, log_file, startupinfo=None, creationflags: int = 0) -> dict:
-    """Spawns hosted child bots detached from the host's process group/session when possible."""
+    """Spawns hosted bots directly under the host process without detaching a new session."""
     kwargs = {
         "cwd": cwd,
         "stdout": log_file,
@@ -177,12 +177,9 @@ def _hosted_popen_kwargs(cwd: str, log_file, startupinfo=None, creationflags: in
         "errors": "ignore",
         "close_fds": True,
     }
-    if os.name == "posix":
-        kwargs["start_new_session"] = True
-    elif os.name == "nt":
-        if startupinfo is not None:
-            kwargs["startupinfo"] = startupinfo
-        kwargs["creationflags"] = creationflags | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    if os.name == "nt" and startupinfo is not None:
+        kwargs["startupinfo"] = startupinfo
+        kwargs["creationflags"] = creationflags
     return kwargs
 
 # Configurable RAM threshold (%) for automatic cleanup when AutoClear RAM is ON
@@ -2927,7 +2924,7 @@ if __name__ == '__main__':
                 f"📊 Data Dir: {IROTECH_DIR}\n🔑 Owner ID: {OWNER_ID}\n🛡️ Admins: {admin_ids}\n" + "="*40)
     keep_alive()
     threading.Thread(target=_autoclear_ram_watchdog, daemon=True).start()
-    threading.Thread(target=_hosted_scripts_watchdog_loop, daemon=True, name="HostedScriptsWatchdog").start()
+    threading.Thread(target=_hosted_scripts_watchdog_loop, daemon=False, name="HostedScriptsWatchdog").start()
     logger.info("🚀 Starting polling...")
     while not HOST_SHUTDOWN_EVENT.is_set():
         try:
