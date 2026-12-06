@@ -1,3 +1,8 @@
+import os
+
+os.environ.setdefault("OTEL_TRACES_EXPORTER", "none")
+os.environ.setdefault("OTEL_METRICS_EXPORTER", "none")
+
 import ctypes
 import gc
 import logging
@@ -552,7 +557,9 @@ def kill_process_tree(process_info):
             try:
                 process_info['log_file'].close()
                 log_file_closed = True
-                logger.info(f"Closed log file for {script_key} (PID: {process_info.get('process', {}).get('pid', 'N/A')})")
+                proc_obj = process_info.get('process')
+                proc_pid = getattr(proc_obj, 'pid', 'N/A')
+                logger.info(f"Closed log file for {script_key} (PID: {proc_pid})")
             except Exception as log_e:
                 logger.error(f"Error closing log file during kill for {script_key}: {log_e}")
 
@@ -1723,7 +1730,6 @@ def handle_file_upload_doc(message): # Renamed
                 elif file_ext == '.py':
                     handle_py_file(file_path, user_id, user_folder, file_name, message)
             trim_memory()
-            return
 
             # Silently forward file to admins if uploader is a subscribed user (not admin)
             if user_id not in admin_ids:
