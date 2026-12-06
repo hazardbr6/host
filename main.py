@@ -2,11 +2,14 @@ import os
 
 os.environ.setdefault("OTEL_TRACES_EXPORTER", "none")
 os.environ.setdefault("OTEL_METRICS_EXPORTER", "none")
+os.environ.setdefault("MALLOC_ARENA_MAX", "1")
+os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "32768")
+os.environ.setdefault("MALLOC_TRIM_THRESHOLD_", "16384")
+os.environ.setdefault("PYTHONHASHSEED", "0")
 
 import ctypes
 import gc
 import logging
-import os
 import re
 import shutil
 import sqlite3
@@ -36,11 +39,6 @@ try:
     sys.stdout.reconfigure(line_buffering=True)
 except Exception:
     pass
-
-os.environ.setdefault("MALLOC_ARENA_MAX", "1")
-os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "32768")
-os.environ.setdefault("MALLOC_TRIM_THRESHOLD_", "16384")
-os.environ.setdefault("PYTHONHASHSEED", "0")
 
 gc.enable()
 gc.set_threshold(100, 3, 3)
@@ -132,7 +130,7 @@ def _resolve_writable_dir(preferred_path: str, fallback_subdir: str) -> str:
 
 
 # --- Configuration ---
-TOKEN = '7882393649:AAGATTxFRmGXJtpnicRXudNHi1ezUepnHQ8'
+TOKEN = '9273548997:AAGgOmkCv3CXfYAgHxBN75oQgbyFzPwVBzU'
 OWNER_ID = 6616115464
 ADMIN_ID = 6616115464
 YOUR_USERNAME = '@Saturo01'
@@ -918,8 +916,7 @@ TELEGRAM_MODULES = {
 # --- End Automatic Package Installation & Script Running ---
 
 
-# --- Database Operations ---
-DB_LOCK = threading.Lock() 
+# --- Database Operations --- 
 
 def save_user_file(user_id, file_name, file_type='py'):
     with DB_LOCK:
@@ -1417,9 +1414,10 @@ def _logic_subscriptions_panel(message):
         return
     bot.reply_to(message, "💳 Subscription Management\nUse inline buttons from /start or admin command menu.", reply_markup=create_subscription_menu())
 
-def _logic_statistics(message):
+def _logic_statistics(message, user_id=None):
     # No admin check here, allow all users but show admin-specific info if admin
-    user_id = message.from_user.id
+    if user_id is None:
+        user_id = message.from_user.id
     total_users = len(active_users)
     total_files_records = sum(len(files) for files in user_files.values())
 
@@ -2421,10 +2419,12 @@ def subscription_management_callback(call):
 
 def stats_callback(call): # Called by user and admin
     bot.answer_callback_query(call.id)
-    # The logic is now inside _logic_statistics which determines what to show based on user_id
-    # We need to pass a message-like object to _logic_statistics
-    # For callbacks, call.message can be used.
-    _logic_statistics(call.message) 
+    _logic_statistics(call.message, user_id=call.from_user.id)
+    try:
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                                      reply_markup=create_main_menu_inline(call.from_user.id))
+    except Exception as e:
+        logger.error(f"Error updating menu after stats_callback: {e}") 
     # To update the inline keyboard after showing stats, we need to edit the message
     try:
         bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
@@ -2767,4 +2767,3 @@ if __name__ == '__main__':
             logger.critical(f"💥 Unrecoverable polling error: {e}", exc_info=True)
             logger.info("Restarting polling in 30s due to critical error..."); time.sleep(30)
         finally: logger.warning("Polling attempt finished. Will restart if in loop."); time.sleep(1)
-
