@@ -158,11 +158,32 @@ bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=2)
 
 # --- Tunable Keep-Alive Settings ---
 AUTO_RESTART_HOSTED_SCRIPTS = True
+STOP_HOSTED_SCRIPTS_ON_HOST_EXIT = False
 CHILD_WATCHDOG_INTERVAL_SEC = 5.0
 CHILD_RESTART_DELAY_SEC = 2.0
 HOST_SHUTDOWN_EVENT = threading.Event()
 MANUAL_STOPPED_SCRIPTS = set()
 CHILD_WATCHDOG_LOCK = threading.Lock()
+
+
+def _hosted_popen_kwargs(cwd: str, log_file, startupinfo=None, creationflags: int = 0) -> dict:
+    """Spawns hosted child bots detached from the host's process group/session when possible."""
+    kwargs = {
+        "cwd": cwd,
+        "stdout": log_file,
+        "stderr": log_file,
+        "stdin": subprocess.DEVNULL,
+        "encoding": "utf-8",
+        "errors": "ignore",
+        "close_fds": True,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        if startupinfo is not None:
+            kwargs["startupinfo"] = startupinfo
+        kwargs["creationflags"] = creationflags | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return kwargs
 
 # Configurable RAM threshold (%) for automatic cleanup when AutoClear RAM is ON
 AUTOCLEAR_RAM_THRESHOLD_PERCENT = 85.0
@@ -659,12 +680,7 @@ def _restart_hosted_script_entry(script_key: str, info: dict) -> None:
         cmd = [sys.executable, script_path] if file_type == "py" else ["node", script_path]
         proc = subprocess.Popen(
             cmd,
-            cwd=user_folder,
-            stdout=new_log,
-            stderr=new_log,
-            stdin=subprocess.PIPE,
-            encoding="utf-8",
-            errors="ignore",
+            **_hosted_popen_kwargs(user_folder, new_log),
         )
         bot_scripts[script_key] = {
             "process": proc,
@@ -860,9 +876,8 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
                  startupinfo = subprocess.STARTUPINFO(); startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                  startupinfo.wShowWindow = subprocess.SW_HIDE
             process = subprocess.Popen(
-                [sys.executable, script_path], cwd=user_folder, stdout=log_file, stderr=log_file,
-                stdin=subprocess.PIPE, startupinfo=startupinfo, creationflags=creationflags,
-                encoding='utf-8', errors='ignore'
+                [sys.executable, script_path],
+                **_hosted_popen_kwargs(user_folder, log_file, startupinfo=startupinfo, creationflags=creationflags),
             )
             logger.info(f"Started Python process {process.pid} for {script_key}")
             bot_scripts[script_key] = {
@@ -975,9 +990,8 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
                  startupinfo = subprocess.STARTUPINFO(); startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                  startupinfo.wShowWindow = subprocess.SW_HIDE
             process = subprocess.Popen(
-                ['node', script_path], cwd=user_folder, stdout=log_file, stderr=log_file,
-                stdin=subprocess.PIPE, startupinfo=startupinfo, creationflags=creationflags,
-                encoding='utf-8', errors='ignore'
+                ['node', script_path],
+                **_hosted_popen_kwargs(user_folder, log_file, startupinfo=startupinfo, creationflags=creationflags),
             )
             logger.info(f"Started JS process {process.pid} for {script_key}")
             bot_scripts[script_key] = {
@@ -2864,16 +2878,25 @@ def _handle_host_signal(signum, frame):
 def cleanup():
     if "HOST_SHUTDOWN_EVENT" in globals():
         HOST_SHUTDOWN_EVENT.set()
-    logger.warning("Shutdown. Cleaning up processes...")
+    logger.warning("Shutdown. Cleaning up host resources...")
     scripts_map = globals().get("bot_scripts")
     manual_stopped = globals().get("MANUAL_STOPPED_SCRIPTS")
     if isinstance(scripts_map, dict):
         for key in list(scripts_map.keys()):
-            if isinstance(manual_stopped, set):
-                manual_stopped.add(key)
             info = scripts_map.pop(key, None)
-            if info and "kill_process_tree" in globals():
-                kill_process_tree(info)
+            if STOP_HOSTED_SCRIPTS_ON_HOST_EXIT:
+                if isinstance(manual_stopped, set):
+                    manual_stopped.add(key)
+                if info and "kill_process_tree" in globals():
+                    kill_process_tree(info)
+            elif isinstance(info, dict):
+                old_log = info.get("log_file")
+                if old_log and hasattr(old_log, "close") and not old_log.closed:
+                    try:
+                        old_log.flush()
+                        old_log.close()
+                    except Exception:
+                        pass
     db_lock = globals().get("DB_LOCK")
     conn = globals().get("_DB_CONN")
     if conn is not None:
