@@ -106,6 +106,26 @@ def keep_alive():
     t.start()
     print("Flask Keep-Alive server started.")
 
+# --- Tunable Path & Resource Settings ---
+RUNTIME_ROOT_DIR = os.environ.get("BOT_RUNTIME_DIR", "/tmp")
+FALLBACK_ROOT_DIR = "/tmp"
+
+
+def _resolve_writable_dir(preferred_path: str, fallback_subdir: str) -> str:
+    """Ensures a writable directory exists, falling back to /tmp on read-only filesystems."""
+    try:
+        os.makedirs(preferred_path, exist_ok=True)
+        test_file = os.path.join(preferred_path, f".write_test_{os.getpid()}")
+        with open(test_file, "w", encoding="ascii") as f:
+            f.write("ok")
+        os.remove(test_file)
+        return preferred_path
+    except OSError:
+        fallback_path = os.path.join(FALLBACK_ROOT_DIR, fallback_subdir)
+        os.makedirs(fallback_path, exist_ok=True)
+        return fallback_path
+
+
 # --- Configuration ---
 TOKEN = '7882393649:AAGATTxFRmGXJtpnicRXudNHi1ezUepnHQ8'
 OWNER_ID = 6616115464
@@ -114,17 +134,20 @@ YOUR_USERNAME = '@Saturo01'
 UPDATE_CHANNEL = 'https://t.me/Saturo01'
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-UPLOAD_BOTS_DIR = os.path.join(BASE_DIR, 'upload_bots')
-IROTECH_DIR = os.path.join(BASE_DIR, 'inf')
+UPLOAD_BOTS_DIR = _resolve_writable_dir(
+    os.path.join(RUNTIME_ROOT_DIR, 'upload_bots'),
+    'atx_host/upload_bots'
+)
+IROTECH_DIR = _resolve_writable_dir(
+    os.path.join(RUNTIME_ROOT_DIR, 'inf'),
+    'atx_host/inf'
+)
 DATABASE_PATH = os.path.join(IROTECH_DIR, 'bot_data.db')
 
 FREE_USER_LIMIT = 5
 SUBSCRIBED_USER_LIMIT = 15
 ADMIN_LIMIT = 99999
 OWNER_LIMIT = float('inf')
-
-os.makedirs(UPLOAD_BOTS_DIR, exist_ok=True)
-os.makedirs(IROTECH_DIR, exist_ok=True)
 
 # Limit handler threads to avoid thread-stack RAM spikes under load
 bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=2)
