@@ -1,5 +1,6 @@
 import os
-
+import atexit
+import signal
 os.environ.setdefault("OTEL_TRACES_EXPORTER", "none")
 os.environ.setdefault("OTEL_METRICS_EXPORTER", "none")
 os.environ.setdefault("MALLOC_ARENA_MAX", "1")
@@ -155,13 +156,13 @@ OWNER_LIMIT = float('inf')
 # Limit handler threads to avoid thread-stack RAM spikes under load
 bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=2)
 
-# --- Data structures ---
-bot_scripts = {}
-user_subscriptions = {}
-user_files = {}
-active_users = set()
-admin_ids = {ADMIN_ID, OWNER_ID}
-bot_locked = False
+# --- Tunable Keep-Alive Settings ---
+AUTO_RESTART_HOSTED_SCRIPTS = True
+CHILD_WATCHDOG_INTERVAL_SEC = 5.0
+CHILD_RESTART_DELAY_SEC = 2.0
+HOST_SHUTDOWN_EVENT = threading.Event()
+MANUAL_STOPPED_SCRIPTS = set()
+CHILD_WATCHDOG_LOCK = threading.Lock()
 
 # Configurable RAM threshold (%) for automatic cleanup when AutoClear RAM is ON
 AUTOCLEAR_RAM_THRESHOLD_PERCENT = 85.0
@@ -610,6 +611,115 @@ def kill_process_tree(process_info):
     except Exception as e:
         logger.error(f"❌ Unexpected error killing process tree for PID {pid or 'N/A'} ({script_key}): {e}", exc_info=True)
 
+def _restart_hosted_script_entry(script_key: str, info: dict) -> None:
+    """Restarts a hosted script that exited on its own unless manually stopped."""
+    if not AUTO_RESTART_HOSTED_SCRIPTS or HOST_SHUTDOWN_EVENT.is_set():
+        return
+    if script_key in MANUAL_STOPPED_SCRIPTS:
+        return
+
+    script_owner_id = info.get("script_owner_id")
+    file_name = info.get("file_name")
+    file_type = info.get("type", "py")
+    user_folder = info.get("user_folder") or (
+        get_user_folder(script_owner_id) if isinstance(script_owner_id, int) else None
+    )
+    chat_id = info.get("chat_id")
+
+    if not isinstance(script_owner_id, int) or not file_name or not user_folder:
+        return
+
+    script_path = os.path.join(user_folder, file_name)
+    if not os.path.exists(script_path):
+        logger.warning(f"[KeepAlive] Missing script '{script_path}' for {script_key}; skipping restart.")
+        return
+
+    old_log = info.get("log_file")
+    if old_log and hasattr(old_log, "close") and not old_log.closed:
+        try:
+            old_log.close()
+        except Exception:
+            pass
+
+    log_file_path = os.path.join(user_folder, f"{os.path.splitext(file_name)[0]}.log")
+    try:
+        new_log = open(log_file_path, "a", encoding="utf-8", errors="ignore")
+    except Exception as e:
+        logger.error(f"[KeepAlive] Failed to reopen log '{log_file_path}' for {script_key}: {e}")
+        return
+
+    try:
+        cmd = [sys.executable, script_path] if file_type == "py" else ["node", script_path]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=user_folder,
+            stdout=new_log,
+            stderr=new_log,
+            stdin=subprocess.PIPE,
+            encoding="utf-8",
+            errors="ignore",
+        )
+        bot_scripts[script_key] = {
+            "process": proc,
+            "log_file": new_log,
+            "file_name": file_name,
+            "chat_id": chat_id,
+            "script_owner_id": script_owner_id,
+            "start_time": datetime.now(),
+            "user_folder": user_folder,
+            "type": file_type,
+            "script_key": script_key,
+        }
+        logger.warning(f"[KeepAlive] Auto-restarted {script_key} (new PID: {proc.pid})")
+        if chat_id:
+            try:
+                bot.send_message(
+                    chat_id,
+                    f"♻️ Script `{file_name}` stopped unexpectedly and was auto-restarted (PID: `{proc.pid}`).",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+    except Exception as e:
+        try:
+            new_log.close()
+        except Exception:
+            pass
+        logger.error(f"[KeepAlive] Failed to restart {script_key}: {e}", exc_info=True)
+
+
+def _hosted_scripts_watchdog_loop() -> None:
+    """Keeps hosted user scripts running until explicitly stopped via Stop or Delete."""
+    while not HOST_SHUTDOWN_EVENT.is_set():
+        if HOST_SHUTDOWN_EVENT.wait(CHILD_WATCHDOG_INTERVAL_SEC):
+            break
+        if not AUTO_RESTART_HOSTED_SCRIPTS:
+            continue
+
+        with CHILD_WATCHDOG_LOCK:
+            snapshot = list(bot_scripts.items())
+
+        for script_key, info in snapshot:
+            if HOST_SHUTDOWN_EVENT.is_set() or script_key in MANUAL_STOPPED_SCRIPTS:
+                continue
+
+            proc = info.get("process")
+            alive = False
+            if proc is not None and getattr(proc, "pid", None):
+                try:
+                    p = psutil.Process(proc.pid)
+                    alive = p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    alive = False
+                except Exception:
+                    alive = proc.poll() is None
+
+            if not alive:
+                logger.warning(f"[KeepAlive] Detected stopped script {script_key}; restarting in {CHILD_RESTART_DELAY_SEC}s...")
+                if HOST_SHUTDOWN_EVENT.wait(CHILD_RESTART_DELAY_SEC):
+                    break
+                if script_key not in MANUAL_STOPPED_SCRIPTS and not HOST_SHUTDOWN_EVENT.is_set():
+                    _restart_hosted_script_entry(script_key, dict(info))
 # --- Automatic Package Installation & Script Running ---
 
 def attempt_install_pip(module_name, message):
@@ -2732,10 +2842,19 @@ def process_check_subscription_id(message):
 # --- End Callback Query Handlers ---
 
 # --- Cleanup Function ---
+def _handle_host_signal(signum, frame):
+    logger.warning(f"[KeepAlive] Received signal {signum}; shutting down cleanly...")
+    HOST_SHUTDOWN_EVENT.set()
+    cleanup()
+    sys.exit(0)
+
+
 def cleanup():
+    HOST_SHUTDOWN_EVENT.set()
     logger.warning("Shutdown. Cleaning up processes...")
     script_keys_to_stop = list(bot_scripts.keys())
     for key in script_keys_to_stop:
+        MANUAL_STOPPED_SCRIPTS.add(key)
         if key in bot_scripts:
             kill_process_tree(bot_scripts[key])
             del bot_scripts[key]
@@ -2749,16 +2868,23 @@ def cleanup():
             _DB_CONN = None
     trim_memory()
     logger.warning("Cleanup finished.")
-
 # --- Main Execution ---
 if __name__ == '__main__':
+    atexit.register(cleanup)
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_host_signal)
+        except Exception:
+            pass
+
     logger.info("="*40 + "\n🤖 Bot Starting Up...\n" + f"🐍 Python: {sys.version.split()[0]}\n" +
                 f"🔧 Base Dir: {BASE_DIR}\n📁 Upload Dir: {UPLOAD_BOTS_DIR}\n" +
                 f"📊 Data Dir: {IROTECH_DIR}\n🔑 Owner ID: {OWNER_ID}\n🛡️ Admins: {admin_ids}\n" + "="*40)
     keep_alive()
     threading.Thread(target=_autoclear_ram_watchdog, daemon=True).start()
+    threading.Thread(target=_hosted_scripts_watchdog_loop, daemon=True, name="HostedScriptsWatchdog").start()
     logger.info("🚀 Starting polling...")
-    while True:
+    while not HOST_SHUTDOWN_EVENT.is_set():
         try:
             bot.infinity_polling(logger_level=logging.INFO, timeout=60, long_polling_timeout=30)
         except requests.exceptions.ReadTimeout: logger.warning("Polling ReadTimeout. Restarting in 5s..."); time.sleep(5)
