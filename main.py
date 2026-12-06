@@ -167,7 +167,6 @@ CHILD_WATCHDOG_LOCK = threading.Lock()
 
 
 def _hosted_popen_kwargs(cwd: str, log_file, startupinfo=None, creationflags: int = 0) -> dict:
-    """Spawns hosted bots directly under the host process without detaching a new session."""
     kwargs = {
         "cwd": cwd,
         "stdout": log_file,
@@ -177,7 +176,9 @@ def _hosted_popen_kwargs(cwd: str, log_file, startupinfo=None, creationflags: in
         "errors": "ignore",
         "close_fds": True,
     }
-    if os.name == "nt" and startupinfo is not None:
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    elif os.name == "nt" and startupinfo is not None:
         kwargs["startupinfo"] = startupinfo
         kwargs["creationflags"] = creationflags
     return kwargs
@@ -735,6 +736,11 @@ def _hosted_scripts_watchdog_loop() -> None:
                     alive = proc.poll() is None
 
             if not alive:
+                _, _, mem_pct = get_container_ram_info_mb()
+                if mem_pct >= 90.0:
+                    perform_ram_cleanup(reason="Watchdog High RAM")
+                    continue
+
                 logger.warning(f"[KeepAlive] Detected stopped script {script_key}; restarting in {CHILD_RESTART_DELAY_SEC}s...")
                 if HOST_SHUTDOWN_EVENT.wait(CHILD_RESTART_DELAY_SEC):
                     break
