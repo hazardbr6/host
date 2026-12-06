@@ -1,29 +1,95 @@
-import telebot
-import subprocess
+import ctypes
+import gc
+import logging
 import os
-import zipfile
-import tempfile
+import re
 import shutil
-from telebot import types
-import time
-from datetime import datetime, timedelta
-# Removed unused telegram.* imports as we are using telebot consistently
-# from telegram import Update
-# from telegram.ext import Updater, CommandHandler, CallbackContext
-import psutil
 import sqlite3
-import json # Kept in case needed elsewhere, but not used in provided logic
-import logging # Kept in case needed elsewhere
-import signal # Kept in case needed elsewhere
+import subprocess
+import sys
+import tempfile
 import threading
-import re # Added for regex matching in auto-install
-import sys # Added for sys.executable
-import atexit
-import requests # For polling exceptions
+import time
+import zipfile
+from datetime import datetime, timedelta
 
-# --- Flask Keep Alive ---
+import psutil
+import requests
+import telebot
 from flask import Flask
-from threading import Thread
+from telebot import types
+
+RAM_CAP_MB = 15
+
+# Minimal thread stack size (64 KB) for lowest possible per-thread RAM
+try:
+    threading.stack_size(65536)
+except Exception:
+    pass
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "1")
+os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "32768")
+os.environ.setdefault("MALLOC_TRIM_THRESHOLD_", "16384")
+os.environ.setdefault("PYTHONHASHSEED", "0")
+
+gc.enable()
+gc.set_threshold(100, 3, 3)
+
+_LIBC = None
+if os.name == "posix":
+    try:
+        _LIBC = ctypes.CDLL(None)
+        _mt = getattr(_LIBC, "malloc_trim", None)
+        if _mt is not None:
+            _mt.argtypes = [ctypes.c_size_t]
+            _mt.restype = ctypes.c_int
+    except Exception:
+        _LIBC = None
+
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.trust_env = False
+_HTTP_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=2, max_retries=0)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
+_HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
+
+
+def _trim_c_heap() -> bool:
+    if _LIBC is None:
+        return False
+    try:
+        return bool(_LIBC.malloc_trim(0))
+    except Exception:
+        return False
+
+
+def trim_memory():
+    """Collects cyclic garbage and trims freed heap pages with minimal overhead."""
+    gc.collect()
+    _trim_c_heap()
+
+
+def _current_rss_mb() -> float:
+    try:
+        with open("/proc/self/statm", "r", encoding="ascii") as f:
+            pages = int(f.read().split()[1])
+        return (pages * os.sysconf("SC_PAGE_SIZE")) / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def trim_ram_to_budget(max_mb: float = RAM_CAP_MB) -> float:
+    gc.collect()
+    _trim_c_heap()
+    rss = _current_rss_mb()
+    if rss > max_mb:
+        gc.collect()
+    return rss
+
 
 app = Flask('')
 
@@ -32,52 +98,200 @@ def home():
     return "I'am Atx File Host"
 
 def run_flask():
-  # Make sure to run on port provided by environment or default to 8080
-  port = int(os.environ.get("PORT", 8080))
-  app.run(host='0.0.0.0', port=port)
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host='0.0.0.0', port=port, threaded=False)
 
 def keep_alive():
-    t = Thread(target=run_flask)
-    t.daemon = True # Allows program to exit even if this thread is running
+    t = threading.Thread(target=run_flask, daemon=True)
     t.start()
     print("Flask Keep-Alive server started.")
-# --- End Flask Keep Alive ---
 
 # --- Configuration ---
-TOKEN = '9273548997:AAFbwW6_w76J9phqKcUlIjLEip1kJ5iQAd8' # Replace with your actual token
-OWNER_ID = 6616115464  # Replace with your Owner ID
-ADMIN_ID = 6616115464 # Replace with your Admin ID (can be same as Owner)
-YOUR_USERNAME = '@Saturo01' # Replace with your Telegram username (without the @)
-UPDATE_CHANNEL = 'https://t.me/Saturo01' # Replace with your update channel link
+TOKEN = '7882393649:AAGATTxFRmGXJtpnicRXudNHi1ezUepnHQ8'
+OWNER_ID = 6616115464
+ADMIN_ID = 6616115464
+YOUR_USERNAME = '@Saturo01'
+UPDATE_CHANNEL = 'https://t.me/Saturo01'
 
-# Folder setup - using absolute paths
-BASE_DIR = os.path.abspath(os.path.dirname(__file__)) # Get script's directory
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOAD_BOTS_DIR = os.path.join(BASE_DIR, 'upload_bots')
-IROTECH_DIR = os.path.join(BASE_DIR, 'inf') # Assuming this name is intentional
+IROTECH_DIR = os.path.join(BASE_DIR, 'inf')
 DATABASE_PATH = os.path.join(IROTECH_DIR, 'bot_data.db')
 
-# File upload limits
 FREE_USER_LIMIT = 5
-SUBSCRIBED_USER_LIMIT = 15 # Changed from 10 to 15
-ADMIN_LIMIT = 99999       # Changed from 50 to 999
-OWNER_LIMIT = float('inf') # Changed from 999 to infinity
-# FREE_MODE_LIMIT = 3 # Removed as free_mode is removed
+SUBSCRIBED_USER_LIMIT = 15
+ADMIN_LIMIT = 99999
+OWNER_LIMIT = float('inf')
 
-# Create necessary directories
 os.makedirs(UPLOAD_BOTS_DIR, exist_ok=True)
 os.makedirs(IROTECH_DIR, exist_ok=True)
 
-# Initialize bot
-bot = telebot.TeleBot(TOKEN)
+# Limit handler threads to avoid thread-stack RAM spikes under load
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=2)
 
 # --- Data structures ---
-bot_scripts = {} # Stores info about running scripts {script_key: info_dict}
-user_subscriptions = {} # {user_id: {'expiry': datetime_object}}
-user_files = {} # {user_id: [(file_name, file_type), ...]}
-active_users = set() # Set of all user IDs that have interacted with the bot
-admin_ids = {ADMIN_ID, OWNER_ID} # Set of admin IDs
+bot_scripts = {}
+user_subscriptions = {}
+user_files = {}
+active_users = set()
+admin_ids = {ADMIN_ID, OWNER_ID}
 bot_locked = False
-# free_mode = False # Removed free_mode
+
+# Configurable RAM threshold (%) for automatic cleanup when AutoClear RAM is ON
+AUTOCLEAR_RAM_THRESHOLD_PERCENT = 85.0
+AUTOCLEAR_RAM_ENABLED = False
+_last_autoclear_ram_time = 0.0
+
+
+def _get_process_and_children_rss_mb(pid: int) -> float:
+    """Returns total RSS in MB for pid and any direct children via /proc (with psutil fallback)."""
+    total_kb = 0
+    pids = {pid}
+
+    children_file = f"/proc/{pid}/task/{pid}/children"
+    if os.path.exists(children_file):
+        try:
+            with open(children_file, "r", encoding="ascii") as f:
+                for tok in f.read().split():
+                    if tok.isdigit():
+                        pids.add(int(tok))
+        except Exception:
+            pass
+
+    for target_pid in pids:
+        status_file = f"/proc/{target_pid}/status"
+        if os.path.exists(status_file):
+            try:
+                with open(status_file, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                total_kb += int(parts[1])
+                            break
+            except Exception:
+                continue
+
+    if total_kb == 0:
+        try:
+            p = psutil.Process(pid)
+            total_kb += int(p.memory_info().rss // 1024)
+        except Exception:
+            pass
+
+    return round(total_kb / 1024.0, 1)
+
+
+def get_container_ram_info_mb() -> tuple[float, float, float]:
+    """Returns (used_mb, total_mb, percent) for the container cgroup or host system."""
+    for cur_path, max_path in (
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            if os.path.exists(cur_path) and os.path.exists(max_path):
+                with open(cur_path, "r", encoding="ascii") as fc, open(max_path, "r", encoding="ascii") as fm:
+                    cur_val = fc.read().strip()
+                    max_val = fm.read().strip()
+                if cur_val.isdigit() and max_val.isdigit():
+                    cur_b = int(cur_val)
+                    max_b = int(max_val)
+                    if 0 < max_b < (1 << 60):
+                        used_mb = round(cur_b / (1024 * 1024), 1)
+                        total_mb = round(max_b / (1024 * 1024), 1)
+                        pct = round(min(100.0, (cur_b / max_b) * 100.0), 1)
+                        return used_mb, total_mb, pct
+        except Exception:
+            pass
+
+    try:
+        vm = psutil.virtual_memory()
+        used_mb = round((vm.total - vm.available) / (1024 * 1024), 1)
+        total_mb = round(vm.total / (1024 * 1024), 1)
+        pct = round(float(vm.percent), 1)
+        return used_mb, total_mb, pct
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+
+def get_system_ram_usage_percent() -> float:
+    """Returns current system/container RAM usage percentage (0-100)."""
+    _, _, pct = get_container_ram_info_mb()
+    return pct
+
+
+def perform_ram_cleanup(reason: str = "Manual") -> str:
+    """Clears Python cyclic garbage, trims freed C heap pages, and reports RAM usage."""
+    before_used_mb, total_ram_mb, before_pct = get_container_ram_info_mb()
+    before_proc_mb = _get_process_and_children_rss_mb(os.getpid())
+
+    collected = gc.collect()
+    trimmed = _trim_c_heap()
+
+    after_used_mb, after_total_mb, after_pct = get_container_ram_info_mb()
+    total_mb = after_total_mb if after_total_mb > 0 else total_ram_mb
+    after_proc_mb = _get_process_and_children_rss_mb(os.getpid())
+
+    return (
+        f"🧹 *RAM Cleanup ({reason})*\n"
+        f"• Total Container RAM : `{total_mb:.1f} MB`\n"
+        f"• Container RAM       : `{before_used_mb:.1f} / {total_mb:.1f} MB` (`{before_pct:.1f}%`) → `{after_used_mb:.1f} / {total_mb:.1f} MB` (`{after_pct:.1f}%`)\n"
+        f"• Host Bot RSS        : `{before_proc_mb:.1f} MB` → `{after_proc_mb:.1f} MB`\n"
+        f"• GC Collected        : `{collected}` objects\n"
+        f"• Heap Trimmed        : `{'Yes' if trimmed else 'N/A'}`"
+    )
+
+
+def build_file_stats_report() -> str:
+    """Builds a status report of running files and each file's current RAM usage in MB."""
+    lines = ["📊 *File Stats (Running & RAM Usage)*", ""]
+    running_items = []
+
+    for script_key, info in list(bot_scripts.items()):
+        file_name = info.get("file_name", script_key)
+        owner_id = info.get("script_owner_id", "?")
+        proc = info.get("process")
+        if is_bot_running(owner_id, file_name) if isinstance(owner_id, int) else False:
+            pid = proc.pid if proc and hasattr(proc, "pid") else None
+            ram_mb = _get_process_and_children_rss_mb(pid) if pid else 0.0
+            running_items.append((file_name, owner_id, pid, ram_mb))
+
+    used_mb, total_mb, sys_pct = get_container_ram_info_mb()
+
+    if not running_items:
+        lines.append("🔴 No scripts are currently running.")
+    else:
+        total_scripts_ram = 0.0
+        for file_name, owner_id, pid, ram_mb in running_items:
+            total_scripts_ram += ram_mb
+            lines.append(f"🟢 `{file_name}` (User `{owner_id}`, PID `{pid}`) — *{ram_mb:.1f} MB*")
+        lines.append("")
+        lines.append(f"💾 *Total Running Scripts RAM:* `{total_scripts_ram:.1f} MB` / `{total_mb:.1f} MB`")
+
+    autoclear_state = "🟢 ON" if AUTOCLEAR_RAM_ENABLED else "⚪ OFF"
+    lines.append(f"📦 *Total Container RAM:* `{total_mb:.1f} MB`")
+    lines.append(
+        f"🖥 *System RAM:* `{used_mb:.1f} / {total_mb:.1f} MB` (`{sys_pct:.1f}%`) | *AutoClear RAM:* {autoclear_state} (`>{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%`)"
+    )
+    return "\n".join(lines)
+
+def _autoclear_ram_watchdog():
+    """Background loop that cleans RAM automatically when usage crosses AUTOCLEAR_RAM_THRESHOLD_PERCENT."""
+    global _last_autoclear_ram_time
+    while True:
+        time.sleep(10)
+        try:
+            if not AUTOCLEAR_RAM_ENABLED:
+                continue
+            now = time.time()
+            if now - _last_autoclear_ram_time < 15:
+                continue
+            current_pct = get_system_ram_usage_percent()
+            if current_pct >= AUTOCLEAR_RAM_THRESHOLD_PERCENT:
+                _last_autoclear_ram_time = now
+                perform_ram_cleanup(reason=f"Auto >{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%")
+        except Exception as e:
+            logger.error(f"AutoClear RAM watchdog error: {e}")
 
 # ════════════════════════════════════════
 # --- FORCE JOIN CONFIGURATION ---
@@ -154,81 +368,97 @@ logger = logging.getLogger(__name__)
 COMMAND_BUTTONS_LAYOUT_USER_SPEC = [
     ["📢 Updates Channel"],
     ["📤 Upload File", "📂 Check Files"],
-    ["⚡ Bot Speed", "📊 Statistics"], # Statistics button kept for users, logic will restrict if not admin
-    ["📞 Contact Owner"]
+    ["📊 File Stats", "/clearram"],
+    ["/autoclearram", "⚡ Bot Speed"],
+    ["📊 Statistics", "📞 Contact Owner"]
 ]
 ADMIN_COMMAND_BUTTONS_LAYOUT_USER_SPEC = [
     ["📢 Updates Channel"],
     ["📤 Upload File", "📂 Check Files"],
-    ["⚡ Bot Speed", "📊 Statistics"],
-    ["💳 Subscriptions", "📢 Broadcast"],
-    ["🔒 Lock Bot", "🟢 Running All Code"], # Changed "Free Mode" to "Running All Code"
-    ["⏳ Pending Files", "👑 Admin Panel"],
-    ["📞 Contact Owner"]
+    ["📊 File Stats", "/clearram"],
+    ["/autoclearram", "⚡ Bot Speed"],
+    ["📊 Statistics", "💳 Subscriptions"],
+    ["📢 Broadcast", "🔒 Lock Bot"],
+    ["🟢 Running All Code", "⏳ Pending Files"],
+    ["👑 Admin Panel", "📞 Contact Owner"]
 ]
 
 # --- Database Setup ---
+DB_LOCK = threading.Lock()
+_DB_CONN = None
+
+
+def get_db():
+    """Returns a single shared SQLite connection configured for low memory and WAL concurrency."""
+    global _DB_CONN
+    if _DB_CONN is None:
+        _DB_CONN = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
+        _DB_CONN.execute("PRAGMA journal_mode=WAL")
+        _DB_CONN.execute("PRAGMA synchronous=NORMAL")
+        _DB_CONN.execute("PRAGMA temp_store=MEMORY")
+        _DB_CONN.execute("PRAGMA cache_size=-1024")  # ~1 MB page cache
+    return _DB_CONN
+
+
 def init_db():
-    """Initialize the database with required tables"""
+    """Initialize the database with required tables."""
     logger.info(f"Initializing database at: {DATABASE_PATH}")
-    try:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False) # Allow access from multiple threads
-        c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS subscriptions
-                     (user_id INTEGER PRIMARY KEY, expiry TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS user_files
-                     (user_id INTEGER, file_name TEXT, file_type TEXT,
-                      PRIMARY KEY (user_id, file_name))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS active_users
-                     (user_id INTEGER PRIMARY KEY)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS admins
-                     (user_id INTEGER PRIMARY KEY)''') # Added admins table
-        # Ensure owner and initial admin are in admins table
-        c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
-        if ADMIN_ID != OWNER_ID:
-             c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (ADMIN_ID,))
-        conn.commit()
-        conn.close()
-        logger.info("Database initialized successfully.")
-    except Exception as e:
-        logger.error(f"❌ Database initialization error: {e}", exc_info=True)
+    with DB_LOCK:
+        try:
+            conn = get_db()
+            c = conn.cursor()
+            c.execute('''CREATE TABLE IF NOT EXISTS subscriptions
+                         (user_id INTEGER PRIMARY KEY, expiry TEXT)''')
+            c.execute('''CREATE TABLE IF NOT EXISTS user_files
+                         (user_id INTEGER, file_name TEXT, file_type TEXT,
+                          PRIMARY KEY (user_id, file_name))''')
+            c.execute('''CREATE TABLE IF NOT EXISTS active_users
+                         (user_id INTEGER PRIMARY KEY)''')
+            c.execute('''CREATE TABLE IF NOT EXISTS admins
+                         (user_id INTEGER PRIMARY KEY)''')
+            c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
+            if ADMIN_ID != OWNER_ID:
+                c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (ADMIN_ID,))
+            conn.commit()
+            c.close()
+            logger.info("Database initialized successfully.")
+        except Exception as e:
+            logger.error(f"❌ Database initialization error: {e}", exc_info=True)
+
 
 def load_data():
-    """Load data from database into memory"""
+    """Load data from database into memory."""
     logger.info("Loading data from database...")
-    try:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
+    with DB_LOCK:
+        try:
+            conn = get_db()
+            c = conn.cursor()
 
-        # Load subscriptions
-        c.execute('SELECT user_id, expiry FROM subscriptions')
-        for user_id, expiry in c.fetchall():
-            try:
-                user_subscriptions[user_id] = {'expiry': datetime.fromisoformat(expiry)}
-            except ValueError:
-                logger.warning(f"⚠️ Invalid expiry date format for user {user_id}: {expiry}. Skipping.")
+            c.execute('SELECT user_id, expiry FROM subscriptions')
+            for user_id, expiry in c.fetchall():
+                try:
+                    user_subscriptions[user_id] = {'expiry': datetime.fromisoformat(expiry)}
+                except ValueError:
+                    logger.warning(f"⚠️ Invalid expiry date format for user {user_id}: {expiry}. Skipping.")
 
-        # Load user files
-        c.execute('SELECT user_id, file_name, file_type FROM user_files')
-        for user_id, file_name, file_type in c.fetchall():
-            if user_id not in user_files:
-                user_files[user_id] = []
-            user_files[user_id].append((file_name, file_type))
+            c.execute('SELECT user_id, file_name, file_type FROM user_files')
+            for user_id, file_name, file_type in c.fetchall():
+                if user_id not in user_files:
+                    user_files[user_id] = []
+                user_files[user_id].append((file_name, file_type))
 
-        # Load active users
-        c.execute('SELECT user_id FROM active_users')
-        active_users.update(user_id for (user_id,) in c.fetchall())
+            c.execute('SELECT user_id FROM active_users')
+            active_users.update(user_id for (user_id,) in c.fetchall())
 
-        # Load admins
-        c.execute('SELECT user_id FROM admins')
-        admin_ids.update(user_id for (user_id,) in c.fetchall()) # Load admins into the set
+            c.execute('SELECT user_id FROM admins')
+            admin_ids.update(user_id for (user_id,) in c.fetchall())
 
-        conn.close()
-        logger.info(f"Data loaded: {len(active_users)} users, {len(user_subscriptions)} subscriptions, {len(admin_ids)} admins.")
-    except Exception as e:
-        logger.error(f"❌ Error loading data: {e}", exc_info=True)
+            c.close()
+            logger.info(f"Data loaded: {len(active_users)} users, {len(user_subscriptions)} subscriptions, {len(admin_ids)} admins.")
+        except Exception as e:
+            logger.error(f"❌ Error loading data: {e}", exc_info=True)
 
-# Initialize DB and Load Data at startup
+
 init_db()
 load_data()
 # --- End Database Setup ---
@@ -636,105 +866,24 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
 
 # --- Map Telegram import names to actual PyPI package names ---
 TELEGRAM_MODULES = {
-    # Main Bot Frameworks
     'telebot': 'pyTelegramBotAPI',
     'telegram': 'python-telegram-bot',
-    'python_telegram_bot': 'python-telegram-bot',
     'aiogram': 'aiogram',
     'pyrogram': 'pyrogram',
     'telethon': 'telethon',
-    'telethon.sync': 'telethon', # Handle specific imports
-    'from telethon.sync import telegramclient': 'telethon', # Example
-
-    # Additional Libraries (add more specific mappings if import name differs)
-    'telepot': 'telepot',
-    'pytg': 'pytg',
     'tgcrypto': 'tgcrypto',
-    'telegram_upload': 'telegram-upload',
-    'telegram_send': 'telegram-send',
-    'telegram_text': 'telegram-text',
-
-    # MTProto & Low-Level
-    'mtproto': 'telegram-mtproto', # Example, check actual package name
-    'tl': 'telethon',  # Part of Telethon, install 'telethon'
-
-    # Utilities & Helpers (examples, verify package names)
-    'telegram_utils': 'telegram-utils',
-    'telegram_logger': 'telegram-logger',
-    'telegram_handlers': 'python-telegram-handlers',
-
-    # Database Integrations (examples)
-    'telegram_redis': 'telegram-redis',
-    'telegram_sqlalchemy': 'telegram-sqlalchemy',
-
-    # Payment & E-commerce (examples)
-    'telegram_payment': 'telegram-payment',
-    'telegram_shop': 'telegram-shop-sdk',
-
-    # Testing & Debugging (examples)
-    'pytest_telegram': 'pytest-telegram',
-    'telegram_debug': 'telegram-debug',
-
-    # Scraping & Analytics (examples)
-    'telegram_scraper': 'telegram-scraper',
-    'telegram_analytics': 'telegram-analytics',
-
-    # NLP & AI (examples)
-    'telegram_nlp': 'telegram-nlp-toolkit',
-    'telegram_ai': 'telegram-ai', # Assuming this exists
-
-    # Web & API Integration (examples)
-    'telegram_api': 'telegram-api-client',
-    'telegram_web': 'telegram-web-integration',
-
-    # Gaming & Interactive (examples)
-    'telegram_games': 'telegram-games',
-    'telegram_quiz': 'telegram-quiz-bot',
-
-    # File & Media Handling (examples)
-    'telegram_ffmpeg': 'telegram-ffmpeg',
-    'telegram_media': 'telegram-media-utils',
-
-    # Security & Encryption (examples)
-    'telegram_2fa': 'telegram-twofa',
-    'telegram_crypto': 'telegram-crypto-bot',
-
-    # Localization & i18n (examples)
-    'telegram_i18n': 'telegram-i18n',
-    'telegram_translate': 'telegram-translate',
-
-    # Common non-telegram examples
     'bs4': 'beautifulsoup4',
     'requests': 'requests',
-    'pillow': 'Pillow', # Note the capitalization difference
-    'cv2': 'opencv-python', # Common import name for OpenCV
+    'httpx': 'httpx',
+    'aiohttp': 'aiohttp',
+    'pillow': 'Pillow',
     'yaml': 'PyYAML',
     'dotenv': 'python-dotenv',
-    'dateutil': 'python-dateutil',
-    'pandas': 'pandas',
-    'numpy': 'numpy',
     'flask': 'Flask',
-    'django': 'Django',
-    'sqlalchemy': 'SQLAlchemy',
-    'asyncio': None, # Core module, should not be installed
-    'json': None,    # Core module
-    'datetime': None,# Core module
-    'os': None,      # Core module
-    'sys': None,     # Core module
-    're': None,      # Core module
-    'time': None,    # Core module
-    'math': None,    # Core module
-    'random': None,  # Core module
-    'logging': None, # Core module
-    'threading': None,# Core module
-    'subprocess':None,# Core module
-    'zipfile':None,  # Core module
-    'tempfile':None, # Core module
-    'shutil':None,   # Core module
-    'sqlite3':None,  # Core module
     'psutil': 'psutil',
-    'atexit': None   # Core module
-
+    'asyncio': None, 'json': None, 'datetime': None, 'os': None,
+    'sys': None, 're': None, 'time': None, 'logging': None,
+    'threading': None, 'subprocess': None, 'sqlite3': None,
 }
 # --- End Automatic Package Installation & Script Running ---
 
@@ -744,147 +893,154 @@ DB_LOCK = threading.Lock()
 
 def save_user_file(user_id, file_name, file_type='py'):
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             c.execute('INSERT OR REPLACE INTO user_files (user_id, file_name, file_type) VALUES (?, ?, ?)',
                       (user_id, file_name, file_type))
             conn.commit()
-            if user_id not in user_files: user_files[user_id] = []
+            c.close()
+            if user_id not in user_files:
+                user_files[user_id] = []
             user_files[user_id] = [(fn, ft) for fn, ft in user_files[user_id] if fn != file_name]
             user_files[user_id].append((file_name, file_type))
-            logger.info(f"Saved file '{file_name}' ({file_type}) for user {user_id}")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error saving file for user {user_id}, {file_name}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error saving file for {user_id}, {file_name}: {e}", exc_info=True)
-        finally: conn.close()
+        except Exception as e:
+            logger.error(f"❌ Error saving file for {user_id}, {file_name}: {e}", exc_info=True)
+
 
 def remove_user_file_db(user_id, file_name):
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             c.execute('DELETE FROM user_files WHERE user_id = ? AND file_name = ?', (user_id, file_name))
             conn.commit()
+            c.close()
             if user_id in user_files:
                 user_files[user_id] = [f for f in user_files[user_id] if f[0] != file_name]
-                if not user_files[user_id]: del user_files[user_id]
-            logger.info(f"Removed file '{file_name}' for user {user_id} from DB")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error removing file for {user_id}, {file_name}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error removing file for {user_id}, {file_name}: {e}", exc_info=True)
-        finally: conn.close()
+                if not user_files[user_id]:
+                    del user_files[user_id]
+        except Exception as e:
+            logger.error(f"❌ Error removing file for {user_id}, {file_name}: {e}", exc_info=True)
+
 
 def add_active_user(user_id):
-    active_users.add(user_id) 
+    active_users.add(user_id)
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             c.execute('INSERT OR IGNORE INTO active_users (user_id) VALUES (?)', (user_id,))
             conn.commit()
-            logger.info(f"Added/Confirmed active user {user_id} in DB")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error adding active user {user_id}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error adding active user {user_id}: {e}", exc_info=True)
-        finally: conn.close()
+            c.close()
+        except Exception as e:
+            logger.error(f"❌ Error adding active user {user_id}: {e}", exc_info=True)
+
 
 def save_subscription(user_id, expiry):
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             expiry_str = expiry.isoformat()
             c.execute('INSERT OR REPLACE INTO subscriptions (user_id, expiry) VALUES (?, ?)', (user_id, expiry_str))
             conn.commit()
+            c.close()
             user_subscriptions[user_id] = {'expiry': expiry}
-            logger.info(f"Saved subscription for {user_id}, expiry {expiry_str}")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error saving subscription for {user_id}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error saving subscription for {user_id}: {e}", exc_info=True)
-        finally: conn.close()
+        except Exception as e:
+            logger.error(f"❌ Error saving subscription for {user_id}: {e}", exc_info=True)
+
 
 def remove_subscription_db(user_id):
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             c.execute('DELETE FROM subscriptions WHERE user_id = ?', (user_id,))
             conn.commit()
-            if user_id in user_subscriptions: del user_subscriptions[user_id]
-            logger.info(f"Removed subscription for {user_id} from DB")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error removing subscription for {user_id}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error removing subscription for {user_id}: {e}", exc_info=True)
-        finally: conn.close()
+            c.close()
+            if user_id in user_subscriptions:
+                del user_subscriptions[user_id]
+        except Exception as e:
+            logger.error(f"❌ Error removing subscription for {user_id}: {e}", exc_info=True)
+
 
 def add_admin_db(admin_id):
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
         try:
+            conn = get_db()
+            c = conn.cursor()
             c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (admin_id,))
             conn.commit()
-            admin_ids.add(admin_id) 
-            logger.info(f"Added admin {admin_id} to DB")
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error adding admin {admin_id}: {e}")
-        except Exception as e: logger.error(f"❌ Unexpected error adding admin {admin_id}: {e}", exc_info=True)
-        finally: conn.close()
+            c.close()
+            admin_ids.add(admin_id)
+        except Exception as e:
+            logger.error(f"❌ Error adding admin {admin_id}: {e}", exc_info=True)
+
 
 def remove_admin_db(admin_id):
     if admin_id == OWNER_ID:
-        logger.warning("Attempted to remove OWNER_ID from admins.")
-        return False 
+        return False
     with DB_LOCK:
-        conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
-        c = conn.cursor()
-        removed = False
         try:
-            c.execute('SELECT 1 FROM admins WHERE user_id = ?', (admin_id,))
-            if c.fetchone():
-                c.execute('DELETE FROM admins WHERE user_id = ?', (admin_id,))
-                conn.commit()
-                removed = c.rowcount > 0 
-                if removed: admin_ids.discard(admin_id); logger.info(f"Removed admin {admin_id} from DB")
-                else: logger.warning(f"Admin {admin_id} found but delete affected 0 rows.")
-            else:
-                logger.warning(f"Admin {admin_id} not found in DB.")
+            conn = get_db()
+            c = conn.cursor()
+            c.execute('DELETE FROM admins WHERE user_id = ?', (admin_id,))
+            conn.commit()
+            removed = c.rowcount > 0
+            c.close()
+            if removed:
                 admin_ids.discard(admin_id)
             return removed
-        except sqlite3.Error as e: logger.error(f"❌ SQLite error removing admin {admin_id}: {e}"); return False
-        except Exception as e: logger.error(f"❌ Unexpected error removing admin {admin_id}: {e}", exc_info=True); return False
-        finally: conn.close()
+        except Exception as e:
+            logger.error(f"❌ Error removing admin {admin_id}: {e}", exc_info=True)
+            return False
 # --- End Database Operations ---
 
 # --- Menu creation (Inline and ReplyKeyboards) ---
 def create_main_menu_inline(user_id):
     markup = types.InlineKeyboardMarkup(row_width=2)
+    autoclear_label = (
+        f"/autoclearram: ON (>{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%)"
+        if AUTOCLEAR_RAM_ENABLED
+        else f"/autoclearram: OFF (>{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%)"
+    )
     buttons = [
         types.InlineKeyboardButton('📢 Updates Channel', url=UPDATE_CHANNEL),
         types.InlineKeyboardButton('📤 Upload File', callback_data='upload'),
         types.InlineKeyboardButton('📂 Check Files', callback_data='check_files'),
+        types.InlineKeyboardButton('📊 File Stats', callback_data='file_stats'),
+        types.InlineKeyboardButton('🧹 /clearram', callback_data='clear_ram'),
+        types.InlineKeyboardButton(autoclear_label, callback_data='toggle_autoclear_ram'),
         types.InlineKeyboardButton('⚡ Bot Speed', callback_data='speed'),
         types.InlineKeyboardButton('📞 Contact Owner', url=f'https://t.me/{YOUR_USERNAME.replace("@", "")}')
     ]
 
     if user_id in admin_ids:
         admin_buttons = [
-            types.InlineKeyboardButton('💳 Subscriptions', callback_data='subscription'), #0
-            types.InlineKeyboardButton('📊 Statistics', callback_data='stats'), #1
-            types.InlineKeyboardButton('🔒 Lock Bot' if not bot_locked else '🔓 Unlock Bot', #2
+            types.InlineKeyboardButton('💳 Subscriptions', callback_data='subscription'),
+            types.InlineKeyboardButton('📊 Statistics', callback_data='stats'),
+            types.InlineKeyboardButton('🔒 Lock Bot' if not bot_locked else '🔓 Unlock Bot',
                                      callback_data='lock_bot' if not bot_locked else 'unlock_bot'),
-            types.InlineKeyboardButton('📢 Broadcast', callback_data='broadcast'), #3
-            types.InlineKeyboardButton('👑 Admin Panel', callback_data='admin_panel'), #4
-            types.InlineKeyboardButton('🟢 Run All User Scripts', callback_data='run_all_scripts') #5
+            types.InlineKeyboardButton('📢 Broadcast', callback_data='broadcast'),
+            types.InlineKeyboardButton('👑 Admin Panel', callback_data='admin_panel'),
+            types.InlineKeyboardButton('🟢 Run All User Scripts', callback_data='run_all_scripts')
         ]
-        markup.add(buttons[0]) # Updates
-        markup.add(buttons[1], buttons[2]) # Upload, Check Files
-        markup.add(buttons[3], admin_buttons[0]) # Speed, Subscriptions
-        markup.add(admin_buttons[1], admin_buttons[3]) # Stats, Broadcast
-        markup.add(admin_buttons[2], admin_buttons[5]) # Lock Bot, Run All Scripts
-        markup.add(admin_buttons[4]) # Admin Panel
-        markup.add(buttons[4]) # Contact
+        markup.add(buttons[0])
+        markup.add(buttons[1], buttons[2])
+        markup.add(buttons[3], buttons[4])
+        markup.add(buttons[5], buttons[6])
+        markup.add(admin_buttons[0], admin_buttons[1])
+        markup.add(admin_buttons[2], admin_buttons[3])
+        markup.add(admin_buttons[5], admin_buttons[4])
+        markup.add(buttons[7])
     else:
         markup.add(buttons[0])
         markup.add(buttons[1], buttons[2])
-        markup.add(buttons[3])
-        markup.add(types.InlineKeyboardButton('📊 Statistics', callback_data='stats')) # Allow non-admins to see stats too
-        markup.add(buttons[4])
+        markup.add(buttons[3], buttons[4])
+        markup.add(buttons[5], buttons[6])
+        markup.add(types.InlineKeyboardButton('📊 Statistics', callback_data='stats'))
+        markup.add(buttons[7])
     return markup
 
 def create_reply_keyboard_main_menu(user_id):
@@ -1193,6 +1349,32 @@ def _logic_bot_speed(message):
         logger.error(f"Error during speed test (cmd): {e}", exc_info=True)
         bot.edit_message_text("❌ Error during speed test.", chat_id, wait_msg.message_id)
 
+def _logic_file_stats(message):
+    bot.reply_to(message, build_file_stats_report(), parse_mode='Markdown')
+
+
+def _logic_clear_ram(message):
+    report = perform_ram_cleanup(reason="Manual")
+    bot.reply_to(message, report, parse_mode='Markdown')
+
+
+def _logic_toggle_autoclear_ram(message):
+    global AUTOCLEAR_RAM_ENABLED
+    AUTOCLEAR_RAM_ENABLED = not AUTOCLEAR_RAM_ENABLED
+    state_text = "🟢 ON" if AUTOCLEAR_RAM_ENABLED else "⚪ OFF"
+    used_mb, total_mb, current_pct = get_container_ram_info_mb()
+    extra = ""
+    if AUTOCLEAR_RAM_ENABLED and current_pct >= AUTOCLEAR_RAM_THRESHOLD_PERCENT:
+        extra = "\n\n" + perform_ram_cleanup(reason=f"Auto >{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%")
+    bot.reply_to(
+        message,
+        f"🔁 *AutoClear RAM:* {state_text}\n"
+        f"• Total Container RAM : `{total_mb:.1f} MB`\n"
+        f"• Trigger Threshold   : `{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%` (`AUTOCLEAR_RAM_THRESHOLD_PERCENT`)\n"
+        f"• Current RAM         : `{used_mb:.1f} / {total_mb:.1f} MB` (`{current_pct:.1f}%`){extra}",
+        parse_mode='Markdown'
+    )
+
 def _logic_contact_owner(message):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton('📞 Contact Owner', url=f'https://t.me/{YOUR_USERNAME.replace("@", "")}'))
@@ -1372,6 +1554,9 @@ BUTTON_TEXT_TO_LOGIC = {
     "📢 Updates Channel": _logic_updates_channel,
     "📤 Upload File": _logic_upload_file,
     "📂 Check Files": _logic_check_files,
+    "📊 File Stats": _logic_file_stats,
+    "/clearram": _logic_clear_ram,
+    "/autoclearram": _logic_toggle_autoclear_ram,
     "⚡ Bot Speed": _logic_bot_speed,
     "📞 Contact Owner": _logic_contact_owner,
     "📊 Statistics": _logic_statistics, 
@@ -1423,6 +1608,19 @@ def ping(message):
     latency = round((time.time() - start_ping_time) * 1000, 2)
     bot.edit_message_text(f"Pong! Latency: {latency} ms", message.chat.id, msg.message_id)
 
+@bot.message_handler(commands=['filestats'])
+def command_file_stats(message):
+    _logic_file_stats(message)
+
+
+@bot.message_handler(commands=['clearram'])
+def command_clear_ram(message):
+    _logic_clear_ram(message)
+
+
+@bot.message_handler(commands=['autoclearram'])
+def command_autoclear_ram(message):
+    _logic_toggle_autoclear_ram(message)
 
 # --- Document (File) Handler ---
 @bot.message_handler(content_types=['document'])
@@ -1456,16 +1654,27 @@ def handle_file_upload_doc(message): # Renamed
     if file_ext not in ['.py', '.js', '.zip']:
         bot.reply_to(message, "⚠️ Unsupported type! Only `.py`, `.js`, `.zip` allowed.")
         return
-    max_file_size = 20 * 1024 * 1024 # 20 MB
-    if doc.file_size > max_file_size:
-        bot.reply_to(message, f"⚠️ File too large (Max: {max_file_size // 1024 // 1024} MB)."); return
+    max_file_size = 20 * 1024 * 1024  # 20 MB
+    if doc.file_size and doc.file_size > max_file_size:
+        bot.reply_to(message, f"⚠️ File too large (Max: {max_file_size // 1024 // 1024} MB).")
+        return
 
     try:
         download_wait_msg = bot.reply_to(message, f"⏳ Downloading `{file_name}`...", parse_mode='Markdown')
         file_info_tg_doc = bot.get_file(doc.file_id)
-        downloaded_file_content = bot.download_file(file_info_tg_doc.file_path)
+        file_url = f"https://api.telegram.org/file/bot{TOKEN}/{file_info_tg_doc.file_path}"
+        user_folder = get_user_folder(user_id)
+        staged_path = os.path.join(user_folder, f".tmp_{int(time.time())}_{file_name}")
+
+        with _HTTP_SESSION.get(file_url, stream=True, timeout=20) as r:
+            r.raise_for_status()
+            with open(staged_path, "wb") as out_f:
+                for chunk in r.iter_content(chunk_size=32768):
+                    if chunk:
+                        out_f.write(chunk)
+
         bot.edit_message_text(f"✅ Downloaded `{file_name}`.", chat_id, download_wait_msg.message_id, parse_mode='Markdown')
-        logger.info(f"Downloaded {file_name} for user {user_id}")
+        logger.info(f"Downloaded {file_name} to {staged_path} for user {user_id}")
 
 # ── ADMIN UPLOADS: host directly (no approval needed) ────
 # Check active subscription status
@@ -1476,18 +1685,22 @@ def handle_file_upload_doc(message): # Renamed
 
         # ── 1. ADMINS & SUBSCRIBED USERS: Host immediately & notify admin silently ──
         if user_id in admin_ids or is_subscribed:
-            user_folder = get_user_folder(user_id)
             if file_ext == '.zip':
-                handle_zip_file(downloaded_file_content, file_name, message)
+                with open(staged_path, "rb") as zf_in:
+                    handle_zip_file(zf_in.read(), file_name, message)
+                try:
+                    os.remove(staged_path)
+                except OSError:
+                    pass
             else:
                 file_path = os.path.join(user_folder, file_name)
-                with open(file_path, 'wb') as f:
-                    f.write(downloaded_file_content)
-                logger.info(f"Auto-run: saved file to {file_path} for user {user_id}")
+                shutil.move(staged_path, file_path)
                 if file_ext == '.js':
                     handle_js_file(file_path, user_id, user_folder, file_name, message)
                 elif file_ext == '.py':
                     handle_py_file(file_path, user_id, user_folder, file_name, message)
+            trim_memory()
+            return
 
             # Silently forward file to admins if uploader is a subscribed user (not admin)
             if user_id not in admin_ids:
@@ -1682,6 +1895,27 @@ def handle_callbacks(call):
         # ────────────────────────────────────────────────────────
         if data == 'upload': upload_callback(call)
         elif data == 'check_files': check_files_callback(call)
+        elif data == 'file_stats':
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, build_file_stats_report(), parse_mode='Markdown')
+        elif data == 'clear_ram':
+            bot.answer_callback_query(call.id, "Clearing RAM...")
+            bot.send_message(call.message.chat.id, perform_ram_cleanup(reason="Manual"), parse_mode='Markdown')
+        elif data == 'toggle_autoclear_ram':
+            global AUTOCLEAR_RAM_ENABLED
+            AUTOCLEAR_RAM_ENABLED = not AUTOCLEAR_RAM_ENABLED
+            state_text = "ON" if AUTOCLEAR_RAM_ENABLED else "OFF"
+            bot.answer_callback_query(call.id, f"/autoclearram: {state_text}")
+            if AUTOCLEAR_RAM_ENABLED and get_system_ram_usage_percent() >= AUTOCLEAR_RAM_THRESHOLD_PERCENT:
+                bot.send_message(call.message.chat.id, perform_ram_cleanup(reason=f"Auto >{AUTOCLEAR_RAM_THRESHOLD_PERCENT:.0f}%"), parse_mode='Markdown')
+            try:
+                bot.edit_message_reply_markup(
+                    call.message.chat.id,
+                    call.message.message_id,
+                    reply_markup=create_main_menu_inline(user_id)
+                )
+            except Exception:
+                pass
         elif data.startswith('file_'): file_control_callback(call)
         elif data.startswith('start_'): start_bot_callback(call)
         elif data.startswith('stop_'): stop_bot_callback(call)
@@ -2471,14 +2705,21 @@ def process_check_subscription_id(message):
 # --- Cleanup Function ---
 def cleanup():
     logger.warning("Shutdown. Cleaning up processes...")
-    script_keys_to_stop = list(bot_scripts.keys()) 
-    if not script_keys_to_stop: logger.info("No scripts running. Exiting."); return
-    logger.info(f"Stopping {len(script_keys_to_stop)} scripts...")
+    script_keys_to_stop = list(bot_scripts.keys())
     for key in script_keys_to_stop:
-        if key in bot_scripts: logger.info(f"Stopping: {key}"); kill_process_tree(bot_scripts[key])
-        else: logger.info(f"Script {key} already removed.")
+        if key in bot_scripts:
+            kill_process_tree(bot_scripts[key])
+            del bot_scripts[key]
+    with DB_LOCK:
+        global _DB_CONN
+        if _DB_CONN is not None:
+            try:
+                _DB_CONN.close()
+            except Exception:
+                pass
+            _DB_CONN = None
+    trim_memory()
     logger.warning("Cleanup finished.")
-atexit.register(cleanup)
 
 # --- Main Execution ---
 if __name__ == '__main__':
@@ -2486,6 +2727,7 @@ if __name__ == '__main__':
                 f"🔧 Base Dir: {BASE_DIR}\n📁 Upload Dir: {UPLOAD_BOTS_DIR}\n" +
                 f"📊 Data Dir: {IROTECH_DIR}\n🔑 Owner ID: {OWNER_ID}\n🛡️ Admins: {admin_ids}\n" + "="*40)
     keep_alive()
+    threading.Thread(target=_autoclear_ram_watchdog, daemon=True).start()
     logger.info("🚀 Starting polling...")
     while True:
         try:
