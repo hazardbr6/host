@@ -410,6 +410,13 @@ ADMIN_COMMAND_BUTTONS_LAYOUT_USER_SPEC = [
     ["👑 Admin Panel", "📞 Contact Owner"]
 ]
 
+bot_scripts = {}
+user_subscriptions = {}
+user_files = {}
+active_users = set()
+admin_ids = {ADMIN_ID, OWNER_ID}
+bot_locked = False
+
 # --- Database Setup ---
 DB_LOCK = threading.Lock()
 _DB_CONN = None
@@ -783,6 +790,7 @@ def run_script(script_path, script_owner_id, user_folder, file_name, message_obj
         return
 
     script_key = f"{script_owner_id}_{file_name}"
+    MANUAL_STOPPED_SCRIPTS.discard(script_key)
     logger.info(f"Attempt {attempt} to run Python script: {script_path} (Key: {script_key}) for user {script_owner_id}")
 
     try:
@@ -895,6 +903,7 @@ def run_js_script(script_path, script_owner_id, user_folder, file_name, message_
         return
 
     script_key = f"{script_owner_id}_{file_name}"
+    MANUAL_STOPPED_SCRIPTS.discard(script_key)
     logger.info(f"Attempt {attempt} to run JS script: {script_path} (Key: {script_key}) for user {script_owner_id}")
 
     try:
@@ -2275,6 +2284,7 @@ def stop_bot_callback(call):
             return
 
         bot.answer_callback_query(call.id, f"⏳ Stopping {file_name} for user {script_owner_id}...")
+        MANUAL_STOPPED_SCRIPTS.add(script_key)
         process_info = bot_scripts.get(script_key)
         if process_info:
             kill_process_tree(process_info)
@@ -2323,6 +2333,7 @@ def restart_bot_callback(call):
             check_files_callback(call); return
 
         bot.answer_callback_query(call.id, f"⏳ Restarting {file_name} for user {script_owner_id}...")
+        MANUAL_STOPPED_SCRIPTS.discard(script_key)
         if is_bot_running(script_owner_id, file_name):
             logger.info(f"Restart: Stopping existing {script_key}...")
             process_info = bot_scripts.get(script_key)
@@ -2380,6 +2391,7 @@ def delete_bot_callback(call):
 
         bot.answer_callback_query(call.id, f"🗑️ Deleting {file_name} for user {script_owner_id}...")
         script_key = f"{script_owner_id}_{file_name}"
+        MANUAL_STOPPED_SCRIPTS.add(script_key)
         if is_bot_running(script_owner_id, file_name):
             logger.info(f"Delete: Stopping {script_key}...")
             process_info = bot_scripts.get(script_key)
@@ -2850,23 +2862,33 @@ def _handle_host_signal(signum, frame):
 
 
 def cleanup():
-    HOST_SHUTDOWN_EVENT.set()
+    if "HOST_SHUTDOWN_EVENT" in globals():
+        HOST_SHUTDOWN_EVENT.set()
     logger.warning("Shutdown. Cleaning up processes...")
-    script_keys_to_stop = list(bot_scripts.keys())
-    for key in script_keys_to_stop:
-        MANUAL_STOPPED_SCRIPTS.add(key)
-        if key in bot_scripts:
-            kill_process_tree(bot_scripts[key])
-            del bot_scripts[key]
-    with DB_LOCK:
-        global _DB_CONN
-        if _DB_CONN is not None:
-            try:
-                _DB_CONN.close()
-            except Exception:
-                pass
-            _DB_CONN = None
-    trim_memory()
+    scripts_map = globals().get("bot_scripts")
+    manual_stopped = globals().get("MANUAL_STOPPED_SCRIPTS")
+    if isinstance(scripts_map, dict):
+        for key in list(scripts_map.keys()):
+            if isinstance(manual_stopped, set):
+                manual_stopped.add(key)
+            info = scripts_map.pop(key, None)
+            if info and "kill_process_tree" in globals():
+                kill_process_tree(info)
+    db_lock = globals().get("DB_LOCK")
+    conn = globals().get("_DB_CONN")
+    if conn is not None:
+        try:
+            if db_lock:
+                with db_lock:
+                    conn.close()
+                    globals()["_DB_CONN"] = None
+            else:
+                conn.close()
+                globals()["_DB_CONN"] = None
+        except Exception:
+            pass
+    if "trim_memory" in globals():
+        trim_memory()
     logger.warning("Cleanup finished.")
 # --- Main Execution ---
 if __name__ == '__main__':
